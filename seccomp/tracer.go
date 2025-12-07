@@ -18,11 +18,14 @@ package seccomp
 
 import (
 	"C"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
+	"unsafe"
 
 	"github.com/nestybox/sysbox-fs/domain"
 	unixIpc "github.com/nestybox/sysbox-ipc/unix"
@@ -63,6 +66,7 @@ var monitoredSyscalls = []string{
 	"listxattr",
 	"llistxattr",
 	"flistxattr",
+	"openat2",
 }
 
 // Seccomp's syscall-monitoring/trapping service struct. External packages
@@ -545,6 +549,9 @@ func (t *syscallTracer) processSyscall(
 
 	case "flistxattr":
 		resp, err = t.processFlistxattr(req, fd, cntr)
+
+	case "openat2":
+		resp, err = t.processOpenat2(req, fd, cntr)
 
 	default:
 		logrus.Warnf("Unsupported syscall notification received (%v) on fd %d, pid %d, cntr %s",
@@ -1218,6 +1225,123 @@ func (t *syscallTracer) processSwapoff(
 	logrus.Warnf("Received swapoff syscall")
 
 	return t.createSuccessResponse(req.ID), nil
+}
+
+func (t *syscallTracer) processOpenat2(
+	req *sysRequest,
+	fd int32,
+	cntr domain.ContainerIface) (*sysResponse, error) {
+
+	const openHowSize = int(unsafe.Sizeof(unix.OpenHow{}))
+
+	dirFd := int32(req.Data.Args[0])
+	howAddr := req.Data.Args[2]
+	howSize := int(req.Data.Args[3])
+
+	// Only handle requests that pass a full open_how struct; otherwise let the kernel handle it.
+	if howAddr == 0 || howSize < openHowSize {
+		logrus.Debugf("openat2 skip: missing or short open_how (pid %d, addr 0x%x, size %d)", req.Pid, howAddr, howSize)
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	pathArgs, err := t.memParser.ReadSyscallStringArgs(
+		req.Pid,
+		[]memParserDataElem{{req.Data.Args[1], unix.PathMax, nil}},
+	)
+	if err != nil || len(pathArgs) == 0 {
+		logrus.Debugf("openat2 skip: failed reading path (pid %d, err %v)", req.Pid, err)
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	unsafePath := filepath.Clean(pathArgs[0])
+
+	howData, err := t.memParser.ReadSyscallBytesArgs(
+		req.Pid,
+		[]memParserDataElem{{howAddr, openHowSize, nil}},
+	)
+	if err != nil || len(howData) == 0 {
+		logrus.Debugf("openat2 skip: failed reading open_how (pid %d, err %v)", req.Pid, err)
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	howBytes := []byte(howData[0])
+	if len(howBytes) < openHowSize {
+		logrus.Debugf("openat2 skip: open_how too short after read (pid %d, size %d)", req.Pid, len(howBytes))
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	flags := binary.LittleEndian.Uint64(howBytes[:8])
+	resolve := binary.LittleEndian.Uint64(howBytes[16:24])
+
+	const expectedFlags = unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	const expectedResolve = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_MAGICLINKS
+
+	if flags&expectedFlags != expectedFlags || resolve&expectedResolve != expectedResolve {
+		logrus.Debugf("openat2 skip: flags/resolve mismatch (pid %d, flags 0x%x resolve 0x%x)", req.Pid, flags, resolve)
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	process := t.service.prs.ProcessCreate(req.Pid, 0, 0)
+
+	dirPath, err := process.GetFd(dirFd)
+	if err != nil {
+		logrus.Debugf("openat2 skip: failed GetFd on dirfd %d (pid %d, err %v)", dirFd, req.Pid, err)
+		return t.createContinueResponse(req.ID), nil
+	}
+	dirPath = filepath.Clean(dirPath)
+
+	fullPath := unsafePath
+	if !filepath.IsAbs(fullPath) {
+		fullPath = filepath.Join(dirPath, fullPath)
+	}
+	fullPath = filepath.Clean(fullPath)
+
+	if !strings.HasPrefix(dirPath, "/proc") || !strings.HasPrefix(fullPath, "/proc") {
+		logrus.Debugf("openat2 skip: not under /proc (pid %d, dir %s, path %s)", req.Pid, dirPath, fullPath)
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	mh := t.service.mts.MountHelper()
+	if mh == nil {
+		logrus.Debugf("openat2 skip: mount helper unavailable (pid %d)", req.Pid)
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	mip, err := t.service.mts.NewMountInfoParser(cntr, process, true, true, false)
+	if err != nil {
+		logrus.Debugf("openat2 skip: mount info parser error (pid %d, err %v)", req.Pid, err)
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	var managedProcPath bool
+	for _, procMount := range mh.ProcMounts() {
+		procMount = filepath.Clean(procMount)
+
+		if fullPath == procMount || strings.HasPrefix(fullPath, procMount+"/") {
+			if mip.IsSysboxfsSubmount(procMount) || mip.IsSysboxfsBaseMount(procMount) {
+				managedProcPath = true
+				break
+			}
+		}
+	}
+
+	if !managedProcPath {
+		logrus.Debugf("openat2 skip: path not sysboxfs-managed proc entry (pid %d, path %s)", req.Pid, fullPath)
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	binary.LittleEndian.PutUint64(howBytes[16:24], resolve&^uint64(unix.RESOLVE_NO_XDEV))
+
+	if err := t.memParser.WriteSyscallBytesArgs(
+		req.Pid,
+		[]memParserDataElem{{howAddr, openHowSize, howBytes}},
+	); err != nil {
+		logrus.Debugf("failed to patch openat2 resolve flags on pid %d: %v", req.Pid, err)
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	logrus.Debugf("allowing openat2 on %s by clearing RESOLVE_NO_XDEV (pid %d)", fullPath, req.Pid)
+	return t.createContinueResponse(req.ID), nil
 }
 
 func (t *syscallTracer) createSuccessResponse(id uint64) *sysResponse {

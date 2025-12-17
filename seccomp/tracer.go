@@ -18,10 +18,14 @@ package seccomp
 
 import (
 	"C"
+	"bufio"
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,6 +36,7 @@ import (
 	"github.com/nestybox/sysbox-libs/formatter"
 	linuxUtils "github.com/nestybox/sysbox-libs/linuxUtils"
 	libpidfd "github.com/nestybox/sysbox-libs/pidfd"
+	"github.com/opencontainers/runc/libcontainer/cgroups"
 	libseccomp "github.com/seccomp/libseccomp-golang"
 	"golang.org/x/sys/unix"
 
@@ -51,6 +56,7 @@ var monitoredSyscalls = []string{
 	"reboot",
 	"swapon",
 	"swapoff",
+	"sched_getaffinity",
 	"chown",
 	"fchown",
 	"fchownat",
@@ -516,6 +522,9 @@ func (t *syscallTracer) processSyscall(
 
 	case "swapoff":
 		resp, err = t.processSwapoff(req, fd, cntr)
+
+	case "sched_getaffinity":
+		resp, err = t.processSchedGetaffinity(req, fd, cntr)
 
 	case "chown":
 		resp, err = t.processChown(req, fd, cntr)
@@ -1342,6 +1351,301 @@ func (t *syscallTracer) processOpenat2(
 
 	logrus.Debugf("allowing openat2 on %s by clearing RESOLVE_NO_XDEV (pid %d)", fullPath, req.Pid)
 	return t.createContinueResponse(req.ID), nil
+}
+
+func (t *syscallTracer) processSchedGetaffinity(
+	req *sysRequest,
+	fd int32,
+	cntr domain.ContainerIface) (*sysResponse, error) {
+
+	pid := int32(req.Data.Args[0])
+	cpusetSize := int(req.Data.Args[1])
+	maskAddr := req.Data.Args[2]
+
+	if cpusetSize <= 0 || cpusetSize > int(unsafe.Sizeof(unix.CPUSet{})) || maskAddr == 0 {
+		logrus.Debugf("sched_getaffinity skip: invalid arguments (pid %d, cpusetSize %d, maskAddr %d, pid %d)", req.Pid, cpusetSize, maskAddr, pid)
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	targetPid := int32(req.Pid)
+	if pid != 0 {
+		hostPid, err := translatePidFromNs(int32(req.Pid), pid)
+		if err != nil {
+			logrus.Debugf("sched_getaffinity skip: failed translating pid %d in namespace of %d: %v", pid, req.Pid, err)
+			return t.createContinueResponse(req.ID), nil
+		}
+		targetPid = hostPid
+	}
+	cpuLimit, err := cpuLimitForPid(targetPid)
+	if err != nil {
+		logrus.Debugf("sched_getaffinity skip: cpu limit lookup failed for pid %d: %v", targetPid, err)
+		return t.createContinueResponse(req.ID), nil
+	}
+	if cpuLimit <= 0 {
+		logrus.Debugf("sched_getaffinity skip: cpu limit is 0 for pid %d", targetPid)
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	mask := unix.CPUSet{}
+	mask.Zero()
+	if err := unix.SchedGetaffinity(int(targetPid), &mask); err != nil {
+		logrus.Debugf("sched_getaffinity skip: getaffinity failed for pid %d: %v", targetPid, err)
+		return t.createContinueResponse(req.ID), nil
+	}
+	tot := mask.Count()
+	if tot <= cpuLimit {
+		logrus.Debugf("sched_getaffinity skip: total CPUs is less than or equal to cpu limit for pid %d", targetPid)
+		return t.createContinueResponse(req.ID), nil
+	}
+	count := 0
+	for i := range mask {
+		for j := 0; j < 8*int(unsafe.Sizeof(mask[0])); j++ {
+			if mask[i]&(1<<j) != 0 {
+				if count >= cpuLimit {
+					mask[i] &^= 1 << j
+				}
+				count++
+			}
+		}
+		if count >= cpuLimit {
+			cpusetSize = (i + 1) * int(unsafe.Sizeof(mask[0]))
+			break
+		}
+	}
+
+	if err := t.memParser.WriteSyscallBytesArgs(
+		req.Pid,
+		[]memParserDataElem{{maskAddr, cpusetSize, unsafe.Slice((*byte)(unsafe.Pointer(&mask)), cpusetSize)}},
+	); err != nil {
+		logrus.Debugf("sched_getaffinity skip: failed writing mask for pid %d: %v", req.Pid, err)
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	return t.createSuccessResponseWithRetValue(req.ID, uint64(cpusetSize)), nil
+}
+
+func cpuLimitForPid(pid int32) (int, error) {
+	cgroupsMap, err := cgroups.ParseCgroupFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+	if err != nil {
+		return 0, err
+	}
+
+	if cgroups.IsCgroup2UnifiedMode() {
+		cgPath, ok := cgroupsMap[""]
+		if !ok {
+			return 0, fmt.Errorf("missing cgroup v2 entry")
+		}
+		return cpuLimitForCgroup2(cgPath)
+	}
+
+	cgPath, ok := cgroupsMap["cpu"]
+	if !ok {
+		return 0, nil
+	}
+
+	mounts, err := cgroups.GetCgroupMounts(false)
+	if err != nil {
+		return 0, err
+	}
+
+	var cpuMount string
+	for _, m := range mounts {
+		for _, subsys := range m.Subsystems {
+			if subsys == "cpu" {
+				cpuMount = m.Mountpoint
+				break
+			}
+		}
+		if cpuMount != "" {
+			break
+		}
+	}
+
+	if cpuMount == "" {
+		return 0, fmt.Errorf("cpu cgroup mountpoint not found")
+	}
+
+	return cpuLimitForCgroup1(cpuMount, cgPath)
+}
+
+func cpuLimitForCgroup1(cpuMount, cgPath string) (int, error) {
+	for path := cgPath; ; {
+		limit, unlimited, err := cpuLimitFromQuotaFiles(
+			filepath.Join(cpuMount, strings.TrimPrefix(path, "/"), "cpu.cfs_quota_us"),
+			filepath.Join(cpuMount, strings.TrimPrefix(path, "/"), "cpu.cfs_period_us"),
+		)
+		if err != nil {
+			return 0, err
+		}
+		if !unlimited && limit > 0 {
+			return limit, nil
+		}
+
+		parent := parentCgroupPath(path)
+		if parent == "" {
+			return 0, nil
+		}
+		path = parent
+	}
+}
+
+func cpuLimitForCgroup2(cgPath string) (int, error) {
+	for path := cgPath; ; {
+		limit, unlimited, err := cpuLimitFromMax(filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(path, "/"), "cpu.max"))
+		if err != nil {
+			return 0, err
+		}
+		if !unlimited && limit > 0 {
+			return limit, nil
+		}
+
+		parent := parentCgroupPath(path)
+		if parent == "" {
+			return 0, nil
+		}
+		path = parent
+	}
+}
+
+func cpuLimitFromMax(path string) (int, bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false, err
+	}
+
+	fields := strings.Fields(string(data))
+	if len(fields) < 2 || fields[0] == "max" {
+		return 0, true, nil
+	}
+
+	quota, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil {
+		return 0, false, err
+	}
+
+	period, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil {
+		return 0, false, err
+	}
+
+	limit := quotaToLimit(quota, period)
+	if limit <= 0 {
+		return 0, true, nil
+	}
+
+	return limit, false, nil
+}
+
+func cpuLimitFromQuotaFiles(quotaPath, periodPath string) (int, bool, error) {
+	quota, err := readCgroupInt(quotaPath)
+	if err != nil {
+		return 0, false, err
+	}
+
+	period, err := readCgroupInt(periodPath)
+	if err != nil {
+		return 0, false, err
+	}
+
+	if quota <= 0 || period <= 0 {
+		return 0, true, nil
+	}
+
+	return quotaToLimit(quota, period), false, nil
+}
+
+func parentCgroupPath(path string) string {
+	cleaned := filepath.Clean("/" + strings.TrimPrefix(path, "/"))
+	if cleaned == "/" {
+		return ""
+	}
+	parent := filepath.Dir(cleaned)
+	if parent == "/" {
+		return ""
+	}
+	return parent
+}
+
+// translatePidFromNs resolves a pid relative to a task's pid namespace into a host pid.
+func translatePidFromNs(taskPid int32, nsPid int32) (int32, error) {
+	nsLink, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/pid", taskPid))
+	if err != nil {
+		return 0, fmt.Errorf("read pid ns for %d: %w", taskPid, err)
+	}
+
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0, fmt.Errorf("readdir /proc: %w", err)
+	}
+
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		hostPid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+
+		link, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/pid", hostPid))
+		if err != nil || link != nsLink {
+			continue
+		}
+
+		status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", hostPid))
+		if err != nil {
+			continue
+		}
+
+		if pidInNsMatches(status, int(nsPid)) {
+			return int32(hostPid), nil
+		}
+	}
+
+	return 0, fmt.Errorf("pid %d not found in namespace %s", nsPid, nsLink)
+}
+
+func pidInNsMatches(status []byte, target int) bool {
+	scanner := bufio.NewScanner(bytes.NewReader(status))
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "NSpid:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return false
+		}
+		last := fields[len(fields)-1]
+		val, err := strconv.Atoi(last)
+		if err != nil {
+			return false
+		}
+		return val == target
+	}
+	return false
+}
+
+func quotaToLimit(quota, period int64) int {
+	if quota <= 0 || period <= 0 {
+		return 0
+	}
+
+	return int((quota + period - 1) / period)
+}
+
+func readCgroupInt(path string) (int64, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+
+	val, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil {
+		return 0, err
+	}
+
+	return val, nil
 }
 
 func (t *syscallTracer) createSuccessResponse(id uint64) *sysResponse {

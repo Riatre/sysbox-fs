@@ -54,6 +54,7 @@ type ContainerIface interface {
 	IsImmutableRoMountpoint(mp string) bool
 	IsImmutableOverlapMountpoint(mp string) bool
 	IsRegistrationCompleted() bool
+	CpuLimit() int
 	//
 	// Setters
 	//
@@ -85,6 +86,7 @@ type ContainerStateServiceIface interface {
 		uidSize uint32,
 		gidFirst uint32,
 		gidSize uint32,
+		cpuLimit int,
 		procRoPaths []string,
 		procMaskPaths []string,
 		service ContainerStateServiceIface) ContainerIface

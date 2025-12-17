@@ -15,12 +15,12 @@ type ContainerStateServiceIface struct {
 }
 
 // ContainerCreate provides a mock function with given fields: id, pid, ctime, uidFirst, uidSize, gidFirst, gidSize, procRoPaths, procMaskPaths, service
-func (_m *ContainerStateServiceIface) ContainerCreate(id string, pid uint32, ctime time.Time, uidFirst uint32, uidSize uint32, gidFirst uint32, gidSize uint32, procRoPaths []string, procMaskPaths []string, service domain.ContainerStateServiceIface) domain.ContainerIface {
-	ret := _m.Called(id, pid, ctime, uidFirst, uidSize, gidFirst, gidSize, procRoPaths, procMaskPaths, service)
+func (_m *ContainerStateServiceIface) ContainerCreate(id string, pid uint32, ctime time.Time, uidFirst uint32, uidSize uint32, gidFirst uint32, gidSize uint32, cpuLimit int, procRoPaths []string, procMaskPaths []string, service domain.ContainerStateServiceIface) domain.ContainerIface {
+	ret := _m.Called(id, pid, ctime, uidFirst, uidSize, gidFirst, gidSize, cpuLimit, procRoPaths, procMaskPaths, service)
 
 	var r0 domain.ContainerIface
-	if rf, ok := ret.Get(0).(func(string, uint32, time.Time, uint32, uint32, uint32, uint32, []string, []string, domain.ContainerStateServiceIface) domain.ContainerIface); ok {
-		r0 = rf(id, pid, ctime, uidFirst, uidSize, gidFirst, gidSize, procRoPaths, procMaskPaths, service)
+	if rf, ok := ret.Get(0).(func(string, uint32, time.Time, uint32, uint32, uint32, uint32, int, []string, []string, domain.ContainerStateServiceIface) domain.ContainerIface); ok {
+		r0 = rf(id, pid, ctime, uidFirst, uidSize, gidFirst, gidSize, cpuLimit, procRoPaths, procMaskPaths, service)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(domain.ContainerIface)

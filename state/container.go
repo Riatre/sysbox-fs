@@ -40,6 +40,7 @@ type container struct {
 	uidSize         uint32                      // Uid range size
 	gidFirst        uint32                      // first value of Gid range (host side)
 	gidSize         uint32                      // Gid range size
+	cpuLimit        int                         // CPU limit derived from cgroup constraints (0 = no limit)
 	regCompleted    bool                        // registration completion flag
 	procRoPaths     []string                    // OCI spec read-only proc paths
 	procMaskPaths   []string                    // OCI spec masked proc paths
@@ -61,6 +62,7 @@ func newContainer(
 	uidSize uint32,
 	gidFirst uint32,
 	gidSize uint32,
+	cpuLimit int,
 	procRoPaths []string,
 	procMaskPaths []string,
 	css *containerStateService,
@@ -74,6 +76,7 @@ func newContainer(
 		uidSize:       uidSize,
 		gidFirst:      gidFirst,
 		gidSize:       gidSize,
+		cpuLimit:      cpuLimit,
 		procRoPaths:   procRoPaths,
 		procMaskPaths: procMaskPaths,
 		service:       css,
@@ -279,6 +282,12 @@ func (c *container) IsRegistrationCompleted() bool {
 	return c.regCompleted
 }
 
+func (c *container) CpuLimit() int {
+	c.intLock.RLock()
+	defer c.intLock.RUnlock()
+	return c.cpuLimit
+}
+
 //
 // Setters implementations.
 //
@@ -335,6 +344,10 @@ func (c *container) update(src *container) error {
 	copy(c.procRoPaths, src.procRoPaths)
 	c.procMaskPaths = make([]string, len(src.procMaskPaths))
 	copy(c.procMaskPaths, src.procMaskPaths)
+
+	if c.cpuLimit != src.cpuLimit {
+		c.cpuLimit = src.cpuLimit
+	}
 
 	return nil
 }

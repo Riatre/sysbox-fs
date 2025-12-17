@@ -18,10 +18,14 @@ package seccomp
 
 import (
 	"C"
+	"bufio"
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -51,6 +55,7 @@ var monitoredSyscalls = []string{
 	"reboot",
 	"swapon",
 	"swapoff",
+	"sched_getaffinity",
 	"chown",
 	"fchown",
 	"fchownat",
@@ -516,6 +521,9 @@ func (t *syscallTracer) processSyscall(
 
 	case "swapoff":
 		resp, err = t.processSwapoff(req, fd, cntr)
+
+	case "sched_getaffinity":
+		resp, err = t.processSchedGetaffinity(req, fd, cntr)
 
 	case "chown":
 		resp, err = t.processChown(req, fd, cntr)
@@ -1342,6 +1350,132 @@ func (t *syscallTracer) processOpenat2(
 
 	logrus.Debugf("allowing openat2 on %s by clearing RESOLVE_NO_XDEV (pid %d)", fullPath, req.Pid)
 	return t.createContinueResponse(req.ID), nil
+}
+
+func (t *syscallTracer) processSchedGetaffinity(
+	req *sysRequest,
+	fd int32,
+	cntr domain.ContainerIface) (*sysResponse, error) {
+
+	cpuLimit := cntr.CpuLimit()
+	if cpuLimit <= 0 {
+		logrus.Debugf("sched_getaffinity skip: no cpu limit (pid %d)", req.Pid)
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	pid := int32(req.Data.Args[0])
+	cpusetSize := int(req.Data.Args[1])
+	maskAddr := req.Data.Args[2]
+
+	if cpusetSize <= 0 || cpusetSize > int(unsafe.Sizeof(unix.CPUSet{})) || maskAddr == 0 {
+		logrus.Debugf("sched_getaffinity skip: invalid arguments (pid %d, cpusetSize %d, maskAddr %d, pid %d)", req.Pid, cpusetSize, maskAddr, pid)
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	targetPid := int32(req.Pid)
+	if pid != 0 {
+		hostPid, err := translatePidToHost(int32(req.Pid), pid)
+		if err != nil {
+			logrus.Debugf("sched_getaffinity skip: failed to translate pid to host (pid %d, err %v)", req.Pid, err)
+			return t.createContinueResponse(req.ID), nil
+		}
+		targetPid = hostPid
+	}
+
+	mask := unix.CPUSet{}
+	mask.Zero()
+	if err := unix.SchedGetaffinity(int(targetPid), &mask); err != nil {
+		logrus.Debugf("sched_getaffinity skip: getaffinity failed for pid %d: %v", targetPid, err)
+		return t.createContinueResponse(req.ID), nil
+	}
+	if mask.Count() <= cpuLimit {
+		return t.createContinueResponse(req.ID), nil
+	}
+	count := 0
+	for i := range mask {
+		for j := 0; j < 8*int(unsafe.Sizeof(mask[0])); j++ {
+			if mask[i]&(1<<j) != 0 {
+				if count >= cpuLimit {
+					mask[i] &^= 1 << j
+				}
+				count++
+			}
+		}
+		if count >= cpuLimit {
+			cpusetSize = (i + 1) * int(unsafe.Sizeof(mask[0]))
+			break
+		}
+	}
+
+	if err := t.memParser.WriteSyscallBytesArgs(
+		req.Pid,
+		[]memParserDataElem{{maskAddr, cpusetSize, unsafe.Slice((*byte)(unsafe.Pointer(&mask)), cpusetSize)}},
+	); err != nil {
+		logrus.Debugf("sched_getaffinity skip: failed writing mask for pid %d: %v", req.Pid, err)
+		return t.createContinueResponse(req.ID), nil
+	}
+
+	return t.createSuccessResponseWithRetValue(req.ID, uint64(cpusetSize)), nil
+}
+
+// translatePidToHost resolves a pid relative to a task's pid namespace into a host pid.
+func translatePidToHost(taskPid int32, nsPid int32) (int32, error) {
+	nsLink, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/pid", taskPid))
+	if err != nil {
+		return 0, fmt.Errorf("read pid ns for %d: %w", taskPid, err)
+	}
+
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0, fmt.Errorf("readdir /proc: %w", err)
+	}
+
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		hostPid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+
+		link, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/pid", hostPid))
+		if err != nil || link != nsLink {
+			continue
+		}
+
+		status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", hostPid))
+		if err != nil {
+			continue
+		}
+
+		if pidInNsMatches(status, int(nsPid)) {
+			return int32(hostPid), nil
+		}
+	}
+
+	return 0, fmt.Errorf("pid %d not found in namespace %s", nsPid, nsLink)
+}
+
+func pidInNsMatches(status []byte, target int) bool {
+	scanner := bufio.NewScanner(bytes.NewReader(status))
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "NSpid:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return false
+		}
+		last := fields[len(fields)-1]
+		val, err := strconv.Atoi(last)
+		if err != nil {
+			return false
+		}
+		return val == target
+	}
+	return false
 }
 
 func (t *syscallTracer) createSuccessResponse(id uint64) *sysResponse {

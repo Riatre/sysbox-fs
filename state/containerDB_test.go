@@ -155,6 +155,7 @@ func Test_containerStateService_ContainerCreate(t *testing.T) {
 		uidSize       uint32
 		gidFirst      uint32
 		gidSize       uint32
+		cpuLimit      int
 		procRoPaths   []string
 		procMaskPaths []string
 	}
@@ -168,6 +169,7 @@ func Test_containerStateService_ContainerCreate(t *testing.T) {
 		uidSize:       65535,
 		gidFirst:      1,
 		gidSize:       65535,
+		cpuLimit:      0,
 		procRoPaths:   nil,
 		procMaskPaths: nil,
 		dataStore:     nil,
@@ -194,6 +196,7 @@ func Test_containerStateService_ContainerCreate(t *testing.T) {
 			c1.uidSize,
 			c1.gidFirst,
 			c1.gidSize,
+			c1.cpuLimit,
 			nil,
 			nil,
 		}, c1},
@@ -212,6 +215,7 @@ func Test_containerStateService_ContainerCreate(t *testing.T) {
 				tt.args.uidSize,
 				tt.args.gidFirst,
 				tt.args.gidSize,
+				tt.args.cpuLimit,
 				tt.args.procRoPaths,
 				tt.args.procMaskPaths,
 				css); !reflect.DeepEqual(got, tt.want) {

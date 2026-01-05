@@ -55,6 +55,7 @@ var monitoredSyscalls = []string{
 	"reboot",
 	"swapon",
 	"swapoff",
+	"bpf",
 	"sched_getaffinity",
 	"chown",
 	"fchown",
@@ -142,6 +143,8 @@ type syscallTracer struct {
 	memParser          memParser                         // memParser to utilize for tracee interactions
 	seccompSessionCMap map[string][]seccompSession       // tracks all seccomp sessions associated with a given container
 	pidToContMap       map[uint32]string                 // maps pid -> container id
+	bpfPrograms        map[bpfProgramKey]*bpfProgramHandle
+	bpfProgramsMu      sync.Mutex
 	seccompSessionMu   sync.RWMutex                      // seccomp session table lock
 	seccompUnusedNotif bool                              // seccomp-fd unused notification feature supported by kernel
 	seccompNotifPidTrk *seccompNotifPidTracker           // Ensures seccomp notifs for the same pid are processed sequentially (not in parallel).
@@ -175,6 +178,7 @@ func newSyscallTracer(sms *SyscallMonitorService) *syscallTracer {
 		tracer.seccompSessionCMap = make(map[string][]seccompSession)
 		tracer.pidToContMap = make(map[uint32]string)
 	}
+	tracer.bpfPrograms = make(map[bpfProgramKey]*bpfProgramHandle)
 
 	// Populate hashmap of supported syscalls to monitor.
 	nativeArchId, err := libseccomp.GetNativeArch()
@@ -313,6 +317,8 @@ func (t *syscallTracer) seccompSessionDelete(s seccompSession) {
 	}
 
 	t.seccompSessionMu.Unlock()
+
+	t.cleanupBpfProgramsForPid(uint32(s.pid))
 
 	if len(closeFds) > 0 {
 		for _, fd := range closeFds {
@@ -521,6 +527,9 @@ func (t *syscallTracer) processSyscall(
 
 	case "swapoff":
 		resp, err = t.processSwapoff(req, fd, cntr)
+
+	case "bpf":
+		resp, err = t.processBpf(req, fd, cntr)
 
 	case "sched_getaffinity":
 		resp, err = t.processSchedGetaffinity(req, fd, cntr)
